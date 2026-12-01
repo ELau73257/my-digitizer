@@ -2,7 +2,7 @@
 
 A single-page Streamlit app for extracting x-y data from an image of a graph.
 
-**Live app:** <paste your Streamlit Community Cloud URL here>
+**Live app:** https://my-digitizer-xa7wasrh3ynctyvfxcfs45.streamlit.app/
 
 ## Features
 - Upload PNG, JPG, GIF, TIFF (incl. 16-bit greyscale), BMP, WEBP – colour or greyscale

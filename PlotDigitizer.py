@@ -636,7 +636,8 @@ def dataset_editor(M, xlog, ylog):
     with st.form("add_ds", clear_on_submit=False, border=False):
         c1, c2 = st.columns([3, 2], vertical_alignment="bottom")
         c1.text_input("New dataset name", key="new_ds_name", placeholder="e.g. Sample B")
-        c2.form_submit_button("➕ Add dataset", on_click=cb_add_dataset, width="stretch")
+        c2.form_submit_button("➕ Add", on_click=cb_add_dataset, width="stretch",
+                              help="Add a new dataset with this name")
 
     rk = f"rename_{ds['id']}"
     if rk not in ss:
@@ -644,9 +645,12 @@ def dataset_editor(M, xlog, ylog):
     st.text_input("Rename active dataset", key=rk, on_change=cb_rename, args=(ds["id"],))
 
     c1, c2, c3 = st.columns(3)
-    c1.button("↶ Undo point", on_click=cb_undo, width="stretch", disabled=not ds["points"])
-    c2.button("Clear points", on_click=cb_clear_points, width="stretch", disabled=not ds["points"])
-    c3.button("🗑 Delete set", on_click=cb_delete_dataset, width="stretch")
+    c1.button("↶ Undo", on_click=cb_undo, width="stretch", disabled=not ds["points"],
+              help="Remove the last point added")
+    c2.button("Clear", on_click=cb_clear_points, width="stretch", disabled=not ds["points"],
+              help="Remove all points from this dataset")
+    c3.button("🗑 Delete", on_click=cb_delete_dataset, width="stretch",
+              help="Delete this whole dataset")
 
     if M is None:
         st.info("Calibrate the axes to see coordinates.")
@@ -703,34 +707,35 @@ def reorder_panel(ds, M, xlog, ylog):
     ss[sk] = selected_index(ds) + 1  # clamp after deletions
     st.caption("Pick a point by number, or switch the click mode to **Select point** and "
                "click it on the image. The selected point is circled.")
-    c1, c2 = st.columns([1, 3], vertical_alignment="bottom")
-    c1.number_input("Point #", min_value=1, max_value=n, step=1, key=sk)
+    # Point picker + compact icon buttons (tooltips give the full meaning).
+    c = st.columns([2, 1, 1, 1, 1], gap="small", vertical_alignment="bottom")
+    c[0].number_input("Point #", min_value=1, max_value=n, step=1, key=sk)
     i = selected_index(ds)
-    with c2:
-        b = st.columns(4)
-        b[0].button("⤒ First", on_click=cb_move_point, args=("first",), width="stretch",
-                    disabled=i == 0, key=f"mv_first_{ds['id']}")
-        b[1].button("↑ Up", on_click=cb_move_point, args=("up",), width="stretch",
-                    disabled=i == 0, key=f"mv_up_{ds['id']}")
-        b[2].button("↓ Down", on_click=cb_move_point, args=("down",), width="stretch",
-                    disabled=i == n - 1, key=f"mv_down_{ds['id']}")
-        b[3].button("⤓ Last", on_click=cb_move_point, args=("last",), width="stretch",
-                    disabled=i == n - 1, key=f"mv_last_{ds['id']}")
+    for col, (icon, where, tip, off) in zip(c[1:], [
+        ("⤒", "first", "Move to first", i == 0),
+        ("↑", "up", "Move up one", i == 0),
+        ("↓", "down", "Move down one", i == n - 1),
+        ("⤓", "last", "Move to last", i == n - 1),
+    ]):
+        col.button(icon, on_click=cb_move_point, args=(where,), help=tip, disabled=off,
+                   width="stretch", key=f"mv_{where}_{ds['id']}")
 
     mk = f"move_to_{ds['id']}"
     ss[mk] = min(max(int(ss.get(mk) or i + 1), 1), n)
-    c1, c2 = st.columns([1, 3], vertical_alignment="bottom")
+    c1, c2 = st.columns([2, 2], gap="small", vertical_alignment="bottom")
     c1.number_input("Move to position", min_value=1, max_value=n, step=1, key=mk)
-    c2.button(f"Move point {i + 1} there", on_click=cb_move_point, args=("to",),
-              key=f"mv_to_{ds['id']}")
+    c2.button("Move", on_click=cb_move_point, args=("to",), width="stretch",
+              help=f"Move point {i + 1} to the chosen position", key=f"mv_to_{ds['id']}")
 
+    # Sorting: a dropdown shows the full axis names however narrow the panel is.
     xl, yl = ss.xlabel or "x", ss.ylabel or "y"
-    s = st.columns(5)
-    for col, (label, how) in zip(s, [(f"Sort {xl} ↑", "x"), (f"Sort {xl} ↓", "-x"),
-                                     (f"Sort {yl} ↑", "y"), (f"Sort {yl} ↓", "-y"),
-                                     ("Reverse", "reverse")]):
-        col.button(label, on_click=cb_sort_points, args=(how, M, xlog, ylog),
-                   width="stretch", key=f"sort_{how}_{ds['id']}")
+    sorts = {"x": f"{xl} ↑", "-x": f"{xl} ↓", "y": f"{yl} ↑", "-y": f"{yl} ↓",
+             "reverse": "Reverse order"}
+    c1, c2 = st.columns([3, 1], gap="small", vertical_alignment="bottom")
+    how = c1.selectbox("Sort by", list(sorts), format_func=sorts.get,
+                       key=f"sort_how_{ds['id']}", help="↑ = smallest first, ↓ = largest first")
+    c2.button("Sort", on_click=cb_sort_points, args=(how, M, xlog, ylog),
+              width="stretch", key=f"sort_btn_{ds['id']}")
 
 
 def results_section(M, xlog, ylog):
