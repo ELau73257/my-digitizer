@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<!--
+  Plot Digitizer canvas - a tiny Streamlit component written in plain JS
+  (no build step). Zooming and panning happen entirely in the browser so the
+  picture moves smoothly; only data clicks are sent back to Python.
+-->
+<style>
+  :root { --fg: #31333f; --bg: #ffffff; --muted: rgba(49,51,63,.6); --accent: #ff4b4b; --line: rgba(49,51,63,.2); }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: transparent; color: var(--fg);
+               font-family: "Source Sans Pro", "Source Sans 3", system-ui, sans-serif; font-size: 14px;
+               overflow: hidden; user-select: none; }
+  #bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 2px 0 6px; }
+  .grp { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  button { font: inherit; color: var(--fg); background: var(--bg); border: 0; padding: 4px 10px; cursor: pointer; }
+  .grp button + button { border-left: 1px solid var(--line); }
+  button:hover { color: var(--accent); }
+  button.on { background: var(--accent); color: #fff; }
+  #zoom { width: 160px; accent-color: var(--accent); }
+  #zlabel { min-width: 52px; font-variant-numeric: tabular-nums; }
+  #hint { color: var(--muted); font-size: 12.5px; }
+  #wrap { display: grid; grid-template-columns: auto 22px; grid-template-rows: auto 22px; gap: 4px; }
+  #cv { display: block; border-radius: 6px; border: 1px solid var(--line); touch-action: none; }
+  #panx { width: 100%; accent-color: var(--accent); margin: 0; }
+  #pany { writing-mode: vertical-lr; height: 100%; width: 22px; accent-color: var(--accent); margin: 0; }
+  input:disabled { opacity: .35; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <span class="grp" title="What a left click on the picture does">
+    <button id="tool-click" class="on">✚ Digitize</button>
+    <button id="tool-zoom">🔍 Zoom tool</button>
+  </span>
+  <span class="grp">
+    <button id="zout" title="Zoom out">−</button>
+    <button id="zin" title="Zoom in">+</button>
+    <button id="zfit" title="Show the whole image">Fit</button>
+  </span>
+  <input id="zoom" type="range" min="0" max="1000" step="1" value="0" title="Zoom">
+  <span id="zlabel">1.00×</span>
+  <span id="hint"></span>
+</div>
+<div id="wrap">
+  <canvas id="cv"></canvas>
+  <input id="pany" type="range" min="0" max="1000" step="1" value="500" title="Pan up / down">
+  <input id="panx" type="range" min="0" max="1000" step="1" value="500" title="Pan left / right">
+  <span></span>
+</div>
+
+<script>
+(function () {
+  "use strict";
+  const ZMIN = 1, ZMAX = 20;          // zoom range
+  const CLICK_STEP = 1.25;            // zoom factor per click with the zoom tool / +/- buttons
+  const DRAG_PX = 4;                  // movement that turns a click into a pan
+
+  const cv = document.getElementById("cv"), ctx = cv.getContext("2d");
+  const zoomEl = document.getElementById("zoom"), zlabel = document.getElementById("zlabel");
+  const panx = document.getElementById("panx"), pany = document.getElementById("pany");
+  const hint = document.getElementById("hint");
+  const btnClick = document.getElementById("tool-click"), btnZoom = document.getElementById("tool-zoom");
+
+  let args = null;                    // last args from Python
+  let img = new Image(), imgKey = null, imgW = 1, imgH = 1;
+  let view = { z: 1, cx: 0.5, cy: 0.5 };   // zoom and view centre (fractions of the image)
+  let tool = "click";
+  let dispW = 600, dispH = 400;       // CSS size of the canvas
+  let clickSeq = 0;
+  let hover = null;                   // last mouse position (canvas CSS px)
+
+  // ------------------------------------------------------------- Streamlit glue
+  function send(type, data) {
+    window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, data), "*");
+  }
+  function setHeight() { send("streamlit:setFrameHeight", { height: document.body.scrollHeight + 2 }); }
+  function setValue(v) { send("streamlit:setComponentValue", { value: v, dataType: "json" }); }
+
+  window.addEventListener("message", function (ev) {
+    const d = ev.data;
+    if (!d || d.type !== "streamlit:render") return;
+    applyTheme(d.theme);
+    onRender(d.args);
+  });
+
+  function applyTheme(t) {
+    if (!t) return;
+    const r = document.documentElement.style;
+    if (t.textColor) { r.setProperty("--fg", t.textColor); r.setProperty("--muted", t.textColor + "99"); r.setProperty("--line", t.textColor + "33"); }
+    if (t.backgroundColor) r.setProperty("--bg", t.backgroundColor);
+    if (t.primaryColor) r.setProperty("--accent", t.primaryColor);
+    if (t.font) document.body.style.fontFamily = t.font;
+  }
+
+  function onRender(a) {
+    const first = args === null;
+    args = a;
+    if (a.img_key !== imgKey) {       // new picture: load it and reset the view
+      imgKey = a.img_key;
+      const v = a.view || {};
+      view = { z: clampZ(v.z || 1), cx: v.cx ?? 0.5, cy: v.cy ?? 0.5 };
+      img = new Image();
+      img.onload = function () { imgW = img.naturalWidth; imgH = img.naturalHeight; layout(); };
+      img.src = a.img;
+    } else if (first) {
+      layout();
+    } else {
+      layout();                       // markers / width may have changed
+    }
+  }
+
+  // ------------------------------------------------------------- geometry
+  function clampZ(z) { return Math.min(ZMAX, Math.max(ZMIN, z)); }
+  function geom() {
+    const s = dispW * view.z / imgW;            // screen px per image px
+    const cw = imgW / view.z, ch = imgH / view.z;
+    const left = Math.min(Math.max(view.cx * imgW - cw / 2, 0), imgW - cw);
+    const top = Math.min(Math.max(view.cy * imgH - ch / 2, 0), imgH - ch);
+    return { s: s, cw: cw, ch: ch, left: left, top: top };
+  }
+  // Re-centre so that view.cx/cy match the clamped window (keeps sliders honest).
+  function normalise() {
+    const g = geom();
+    view.cx = (g.left + g.cw / 2) / imgW;
+    view.cy = (g.top + g.ch / 2) / imgH;
+  }
+  function toImage(mx, my) { const g = geom(); return [g.left + mx / g.s, g.top + my / g.s]; }
+
+  // Zoom to `z`, keeping the image point under canvas position (mx, my) fixed.
+  function zoomAt(z, mx, my) {
+    z = clampZ(z);
+    if (mx === undefined) { mx = dispW / 2; my = dispH / 2; }
+    const p = toImage(mx, my);
+    view.z = z;
+    const s = dispW * z / imgW, cw = imgW / z, ch = imgH / z;
+    const left = p[0] - mx / s, top = p[1] - my / s;
+    view.cx = (left + cw / 2) / imgW;
+    view.cy = (top + ch / 2) / imgH;
+    normalise();
+    draw();
+  }
+
+  // slider 0..1000 <-> zoom on a log scale, so every step is a small, even change
+  function zToSlider(z) { return Math.round(1000 * Math.log(z / ZMIN) / Math.log(ZMAX / ZMIN)); }
+  function sliderToZ(v) { return ZMIN * Math.pow(ZMAX / ZMIN, v / 1000); }
+
+  function layout() {
+    if (!args) return;
+    const avail = Math.max(200, document.body.clientWidth - 26);
+    dispW = Math.min(args.max_width || avail, avail);
+    dispH = Math.max(1, Math.round(dispW * imgH / imgW));
+    if (args.max_height && dispH > args.max_height) {   // very tall images: shrink to fit
+      dispH = args.max_height;
+      dispW = Math.round(dispH * imgW / imgH);
+    }
+    const dpr = window.devicePixelRatio || 1;
+    cv.style.width = dispW + "px"; cv.style.height = dispH + "px";
+    cv.width = Math.round(dispW * dpr); cv.height = Math.round(dispH * dpr);
+    panx.style.width = dispW + "px";
+    normalise();
+    draw();
+    setHeight();
+  }
+
+  // ------------------------------------------------------------- drawing
+  function draw() {
+    if (!args) return;
+    const dpr = window.devicePixelRatio || 1;
+    const g = geom();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, dispW, dispH);
+    ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, dispW, dispH);
+    if (img.complete && img.naturalWidth) {
+      ctx.imageSmoothingEnabled = g.s < 3;        // show crisp pixels when zoomed far in
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(img, g.left, g.top, g.cw, g.ch, 0, 0, dispW, dispH);
+    }
+    const P = function (p) { return [(p[0] - g.left) * g.s, (p[1] - g.top) * g.s]; };
+
+    // calibration
+    const cal = args.calib || {};
+    ctx.lineWidth = 1; ctx.strokeStyle = "rgb(0,150,255)";
+    ["X", "Y"].forEach(function (k) {
+      if (cal.O && cal[k]) { const a = P(cal.O), b = P(cal[k]); line([a, b]); }
+    });
+    ctx.font = "bold 13px sans-serif"; ctx.textBaseline = "middle";
+    ["O", "X", "Y"].forEach(function (k) {
+      if (!cal[k]) return;
+      const q = P(cal[k]), x = q[0], y = q[1], r = 11;
+      [["#fff", 5], ["#141414", 2]].forEach(function (cw) {
+        ctx.strokeStyle = cw[0]; ctx.lineWidth = cw[1];
+        line([[x - r, y], [x + r, y]]); line([[x, y - r], [x, y + r]]);
+      });
+      ctx.fillStyle = "rgb(255,235,59)"; ctx.strokeStyle = "#141414"; ctx.lineWidth = 1;
+      ctx.fillRect(x + 6, y - 24, 16, 18); ctx.strokeRect(x + 6, y - 24, 16, 18);
+      ctx.fillStyle = "#141414"; ctx.fillText(k, x + 9.5, y - 15);
+    });
+
+    // data
+    (args.datasets || []).forEach(function (ds) {
+      const active = ds.id === args.active_id;
+      const pts = ds.points.map(P);
+      if (args.show_lines && pts.length > 1) { ctx.strokeStyle = ds.color; ctx.lineWidth = 2; line(pts); }
+      const r = active ? 6 : 5;
+      pts.forEach(function (q, i) {
+        if (q[0] < -20 || q[1] < -20 || q[0] > dispW + 20 || q[1] > dispH + 20) return;
+        ctx.beginPath(); ctx.arc(q[0], q[1], r, 0, 2 * Math.PI);
+        ctx.fillStyle = ds.color; ctx.fill();
+        ctx.lineWidth = 2; ctx.strokeStyle = "#fff"; ctx.stroke();
+        if (active && args.show_numbers) label(String(i + 1), q[0] + 8, q[1] - 10, ds.color);
+      });
+      if (active && args.selected != null && pts[args.selected]) {
+        const q = pts[args.selected];
+        ctx.beginPath(); ctx.arc(q[0], q[1], 11, 0, 2 * Math.PI);
+        ctx.lineWidth = 3; ctx.strokeStyle = "#111"; ctx.stroke();
+        ctx.lineWidth = 1.5; ctx.strokeStyle = "#fff"; ctx.stroke();
+      }
+    });
+
+    // zoom-tool cursor ring
+    if (tool === "zoom" && hover) {
+      ctx.beginPath(); ctx.arc(hover[0], hover[1], 14, 0, 2 * Math.PI);
+      ctx.lineWidth = 1.5; ctx.strokeStyle = "rgba(0,0,0,.6)"; ctx.stroke();
+    }
+    syncControls();
+  }
+  function line(pts) {
+    ctx.beginPath(); ctx.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+    ctx.stroke();
+  }
+  function label(t, x, y, col) {
+    ctx.font = "bold 12px sans-serif"; ctx.textBaseline = "middle";
+    const w = ctx.measureText(t).width + 8;
+    ctx.fillStyle = "rgba(255,255,255,.9)"; ctx.fillRect(x, y - 8, w, 16);
+    ctx.strokeStyle = col; ctx.lineWidth = 1; ctx.strokeRect(x, y - 8, w, 16);
+    ctx.fillStyle = "#111"; ctx.fillText(t, x + 4, y);
+  }
+
+  function syncControls() {
+    if (document.activeElement !== zoomEl) zoomEl.value = zToSlider(view.z);
+    zlabel.textContent = view.z.toFixed(2) + "×";
+    const zoomed = view.z > 1.0001;
+    panx.disabled = pany.disabled = !zoomed;
+    if (document.activeElement !== panx) panx.value = Math.round(view.cx * 1000);
+    if (document.activeElement !== pany) pany.value = Math.round(view.cy * 1000);
+    btnClick.classList.toggle("on", tool === "click");
+    btnZoom.classList.toggle("on", tool === "zoom");
+    btnClick.textContent = "✚ " + (args && args.click_label ? args.click_label : "Digitize");
+    hint.textContent = tool === "zoom"
+      ? "Click to zoom in · Shift/right-click to zoom out · drag to pan"
+      : "Scroll to zoom · drag to pan";
+  }
+
+  // ------------------------------------------------------------- controls (all live, no round trip)
+  zoomEl.addEventListener("input", function () { zoomAt(sliderToZ(+zoomEl.value)); });
+  panx.addEventListener("input", function () { view.cx = +panx.value / 1000; normalise(); draw(); });
+  pany.addEventListener("input", function () { view.cy = +pany.value / 1000; normalise(); draw(); });
+  document.getElementById("zin").onclick = function () { zoomAt(view.z * CLICK_STEP); };
+  document.getElementById("zout").onclick = function () { zoomAt(view.z / CLICK_STEP); };
+  document.getElementById("zfit").onclick = function () { view = { z: 1, cx: .5, cy: .5 }; draw(); };
+  btnClick.onclick = function () { tool = "click"; cv.style.cursor = "crosshair"; draw(); };
+  btnZoom.onclick = function () { tool = "zoom"; cv.style.cursor = "zoom-in"; draw(); };
+  cv.style.cursor = "crosshair";
+
+  function pos(ev) { const r = cv.getBoundingClientRect(); return [ev.clientX - r.left, ev.clientY - r.top]; }
+
+  // mouse wheel / trackpad: smooth zoom around the cursor
+  cv.addEventListener("wheel", function (ev) {
+    ev.preventDefault();
+    const m = pos(ev);
+    const dy = ev.deltaMode === 1 ? ev.deltaY * 16 : ev.deltaY;
+    zoomAt(view.z * Math.exp(-dy * 0.0015), m[0], m[1]);
+  }, { passive: false });
+
+  // drag = pan, short press = click (digitize or zoom, depending on tool)
+  let drag = null;
+  cv.addEventListener("contextmenu", function (ev) { if (tool === "zoom") ev.preventDefault(); });
+  cv.addEventListener("pointerdown", function (ev) {
+    const m = pos(ev);
+    drag = { x0: m[0], y0: m[1], cx: view.cx, cy: view.cy, moved: false, button: ev.button, shift: ev.shiftKey };
+    cv.setPointerCapture(ev.pointerId);
+  });
+  cv.addEventListener("pointermove", function (ev) {
+    const m = pos(ev);
+    hover = m;
+    if (!drag) { if (tool === "zoom") draw(); return; }
+    const dx = m[0] - drag.x0, dy = m[1] - drag.y0;
+    if (!drag.moved && Math.hypot(dx, dy) > DRAG_PX) { drag.moved = true; cv.style.cursor = "grabbing"; }
+    if (drag.moved) {
+      const s = dispW * view.z / imgW;
+      view.cx = drag.cx - dx / s / imgW;
+      view.cy = drag.cy - dy / s / imgH;
+      normalise();
+      draw();
+    }
+  });
+  cv.addEventListener("pointerleave", function () { hover = null; if (tool === "zoom") draw(); });
+  cv.addEventListener("pointerup", function (ev) {
+    const d = drag; drag = null;
+    cv.style.cursor = tool === "zoom" ? "zoom-in" : "crosshair";
+    if (!d || d.moved) return;
+    const m = pos(ev);
+    if (tool === "zoom") {
+      const out = d.button === 2 || d.shift || ev.altKey;
+      zoomAt(out ? view.z / CLICK_STEP : view.z * CLICK_STEP, m[0], m[1]);
+      return;
+    }
+    if (d.button !== 0) return;
+    const p = toImage(m[0], m[1]);
+    if (p[0] < 0 || p[1] < 0 || p[0] > imgW || p[1] > imgH) return;
+    clickSeq += 1;
+    setValue({ x: p[0], y: p[1], scale: dispW * view.z / imgW, seq: clickSeq, t: Date.now(),
+               view: { z: view.z, cx: view.cx, cy: view.cy } });
+  });
+
+  window.addEventListener("resize", layout);
+  send("streamlit:componentReady", { apiVersion: 1 });
+  setHeight();
+})();
+</script>
+</body>
+</html>

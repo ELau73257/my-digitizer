@@ -6,16 +6,25 @@ Run locally:   streamlit run streamlit_app.py
 Requirements:  see requirements.txt
 """
 
+import base64
 import csv
 import hashlib
 import io
 import math
+import os
 
 import numpy as np
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 from PIL import Image, ImageDraw, ImageFont, ImageOps
-from streamlit_image_coordinates import streamlit_image_coordinates
+
+# Custom canvas (plain HTML/JS, see digitizer_canvas/index.html): smooth
+# mouse-wheel / click zoom and live panning happen in the browser.
+_digitizer_canvas = components.declare_component(
+    "digitizer_canvas",
+    path=os.path.join(os.path.dirname(os.path.abspath(__file__)), "digitizer_canvas"),
+)
 
 # ----------------------------------------------------------------------------
 # Constants
@@ -30,9 +39,9 @@ CAL_NAMES = {
     "X": "A labelled point on the X axis",
     "Y": "A labelled point on the Y axis",
 }
-CAL_COLOR = (20, 20, 20)
 MODE_CAL = "1 · Calibrate axes"
 MODE_ADD = "2 · Add points"
+MODE_SEL = "Select point"
 MODE_DEL = "Delete points"
 UPLOAD_TYPES = ["png", "jpg", "jpeg", "gif", "tif", "tiff", "bmp", "webp"]
 
@@ -261,7 +270,7 @@ def init_state():
         version=0, last_click=None, flash=None, mode=MODE_CAL,
         cal_x0="", cal_y0="", cal_x1="", cal_y1="",
         xlabel="x", ylabel="y", xscale="Linear", yscale="Linear",
-        zoom=1.0, cx=50, cy=50,
+        view={"z": 1.0, "cx": 0.5, "cy": 0.5}, img_url=None,
     )
     for k, v in defaults.items():
         if k not in ss:
@@ -282,7 +291,8 @@ def reset_work():
     ss.datasets, ss.active_id = [ds], ds["id"]
     ss.version += 1
     ss.mode = MODE_CAL
-    ss.zoom, ss.cx, ss.cy = 1.0, 50, 50
+    ss.view = {"z": 1.0, "cx": 0.5, "cy": 0.5}
+    ss.img_url = None
     for k in ("cal_x0", "cal_y0", "cal_x1", "cal_y1"):
         ss[k] = ""
 
@@ -367,6 +377,57 @@ def cb_delete_dataset():
     bump()
 
 
+# ---------------- point re-ordering ----------------
+def sel_key(ds_id):
+    return f"sel_pt_{ds_id}"
+
+
+def selected_index(ds):
+    """0-based index of the selected point in `ds`, clamped, or None."""
+    n = len(ds["points"])
+    if n == 0:
+        return None
+    v = st.session_state.get(sel_key(ds["id"]), 1) or 1
+    return min(max(int(v), 1), n) - 1
+
+
+def cb_move_point(where):
+    """Move the selected point of the active dataset.
+    where: "first", "up", "down", "last" or "to" (uses the 'move_to' box)."""
+    ss = st.session_state
+    ds = active_ds()
+    pts, i = ds["points"], selected_index(ds)
+    if i is None:
+        return
+    n = len(pts)
+    j = {
+        "first": 0, "up": i - 1, "down": i + 1, "last": n - 1,
+        "to": int(ss.get(f"move_to_{ds['id']}", i + 1) or i + 1) - 1,
+    }[where]
+    j = min(max(j, 0), n - 1)
+    if j != i:
+        pts.insert(j, pts.pop(i))
+        bump()
+    ss[sel_key(ds["id"])] = j + 1  # keep the same point selected
+
+
+def cb_sort_points(how, M, xlog, ylog):
+    ds = active_ds()
+    if len(ds["points"]) < 2:
+        return
+    i = selected_index(ds)
+    picked = ds["points"][i]
+    if how == "reverse":
+        ds["points"].reverse()
+    else:
+        col = 0 if how in ("x", "-x") else 1
+        ds["points"].sort(
+            key=lambda p: pixel_to_data(M, *p, xlog, ylog)[col], reverse=how.startswith("-")
+        )
+    st.session_state[sel_key(ds["id"])] = ds["points"].index(picked) + 1  # follow the point
+    bump()
+
+
 def cb_load_sample():
     ss = st.session_state
     ss.img = make_sample_image()
@@ -378,56 +439,44 @@ def cb_load_sample():
 
 
 # ----------------------------------------------------------------------------
-# Drawing
+# Drawing (done in the browser by the digitizer_canvas component)
 # ----------------------------------------------------------------------------
-def render_view(img, zoom, cx, cy, disp_w, M, show_lines):
-    """Crop/zoom the image to the display size and draw all markers.
-    Returns (view_image, from_display_fn, scale)."""
-    W, H = img.size
-    cw, ch = W / zoom, H / zoom
-    left = min(max(cx / 100 * W - cw / 2, 0), W - cw)
-    top = min(max(cy / 100 * H - ch / 2, 0), H - ch)
-    scale = disp_w / cw
-    disp_h = max(1, int(round(ch * scale)))
-    view = img.resize((disp_w, disp_h), Image.LANCZOS, box=(left, top, left + cw, top + ch))
-    d = ImageDraw.Draw(view)
-
-    def to_disp(px, py):
-        return (px - left) * scale, (py - top) * scale
-
-    def from_disp(dx, dy):
-        return left + dx / scale, top + dy / scale
-
+def image_data_url(img):
+    """Encode the image once per upload; big photos go as JPEG to stay light."""
     ss = st.session_state
-    # calibration axes + markers
-    cal = ss.calib
-    font = _font(15)
-    if cal["O"] is not None:
-        for k in ("X", "Y"):
-            if cal[k] is not None:
-                d.line([to_disp(*cal["O"]), to_disp(*cal[k])], fill=(0, 150, 255), width=1)
-    for k in CAL_KEYS:
-        if cal[k] is None:
-            continue
-        x, y = to_disp(*cal[k])
-        r = 11
-        for col, wdt in (((255, 255, 255), 5), (CAL_COLOR, 2)):
-            d.line([(x - r, y), (x + r, y)], fill=col, width=wdt)
-            d.line([(x, y - r), (x, y + r)], fill=col, width=wdt)
-        d.rectangle([x + 6, y - 24, x + 22, y - 6], fill=(255, 235, 59), outline=CAL_COLOR)
-        d.text((x + 9, y - 23), k, fill=CAL_COLOR, font=font)
+    if ss.img_url is None:
+        buf = io.BytesIO()
+        if img.width * img.height > 2_500_000:
+            img.save(buf, format="JPEG", quality=92)
+            mime = "image/jpeg"
+        else:
+            img.save(buf, format="PNG")
+            mime = "image/png"
+        ss.img_url = f"data:{mime};base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    return ss.img_url
 
-    # data points
-    aid = ss.active_id
-    for ds in ss.datasets:
-        pts = [to_disp(*p) for p in ds["points"]]
-        if show_lines and len(pts) > 1:
-            d.line(pts, fill=ds["color"], width=2)
-        r = 6 if ds["id"] == aid else 5
-        for x, y in pts:
-            if -r <= x <= disp_w + r and -r <= y <= disp_h + r:
-                d.ellipse([x - r, y - r, x + r, y + r], fill=ds["color"], outline="white", width=2)
-    return view, from_disp, scale
+
+def digitizer_canvas(disp_w, show_lines, show_numbers, selected, click_label):
+    ss = st.session_state
+    return _digitizer_canvas(
+        img=image_data_url(ss.img),
+        img_key=f"{ss.img_id}",
+        view=ss.view,
+        max_width=disp_w,
+        max_height=900,
+        calib={k: (list(v) if v is not None else None) for k, v in ss.calib.items()},
+        datasets=[
+            {"id": d["id"], "color": d["color"], "points": [list(p) for p in d["points"]]}
+            for d in ss.datasets
+        ],
+        active_id=ss.active_id,
+        show_lines=show_lines,
+        show_numbers=show_numbers,
+        selected=selected,
+        click_label=click_label,
+        key="canvas",
+        default=None,
+    )
 
 
 # ----------------------------------------------------------------------------
@@ -456,17 +505,20 @@ def handle_click(px, py, scale):
             return
         active_ds()["points"].append((px, py))
         bump()
-    elif mode == MODE_DEL:
+    elif mode in (MODE_DEL, MODE_SEL):
         ds = active_ds()
         if not ds["points"]:
             return
         dists = [math.dist(p, (px, py)) for p in ds["points"]]
         i = int(np.argmin(dists))
-        if dists[i] * scale <= 15:  # within 15 screen pixels
+        if dists[i] * scale > 15:  # not within 15 screen pixels
+            ss.flash = ("info", f"No point of '{ds['name']}' close to that click.")
+        elif mode == MODE_DEL:
             ds["points"].pop(i)
             bump()
-        else:
-            ss.flash = ("info", f"No point of '{ds['name']}' close to that click.")
+        else:  # select it for re-ordering
+            ss[sel_key(ds["id"])] = i + 1
+            ss[f"reorder_{ds['id']}"] = True
 
 
 # ----------------------------------------------------------------------------
@@ -505,7 +557,10 @@ def sidebar():
         st.header("View")
         disp_w = st.slider("Image display width (px)", 400, 1400, 760, 20)
         show_lines = st.checkbox("Connect points with lines", value=False)
-    return disp_w, show_lines
+        show_numbers = st.checkbox("Number the active dataset's points", value=False)
+        st.caption("On the image: scroll to zoom, drag to pan, or use the 🔍 Zoom tool "
+                   "(click = zoom in, Shift/right-click = zoom out).")
+    return disp_w, show_lines, show_numbers
 
 
 def welcome():
@@ -597,9 +652,12 @@ def dataset_editor(M, xlog, ylog):
         st.info("Calibrate the axes to see coordinates.")
         return
 
+    reorder_panel(ds, M, xlog, ylog)
+
     # Editable table of the active dataset - edits move the markers.
     rows = [pixel_to_data(M, px, py, xlog, ylog) for px, py in ds["points"]]
     df = pd.DataFrame(rows, columns=["x", "y"], dtype=float)
+    df.index = pd.RangeIndex(1, len(df) + 1, name="#")
     st.markdown(f"**Points in '{ds['name']}'** - edit values, add or delete rows")
     edited = st.data_editor(
         df, key=f"editor_{ds['id']}_{ss.version}", num_rows="dynamic",
@@ -630,6 +688,49 @@ def dataset_editor(M, xlog, ylog):
             ds["points"] = new_pts
             bump()
             st.rerun()
+
+
+def reorder_panel(ds, M, xlog, ylog):
+    """Controls for changing the order of the active dataset's points."""
+    ss = st.session_state
+    n = len(ds["points"])
+    on = st.toggle("↕ Re-order points", key=f"reorder_{ds['id']}", disabled=n < 2,
+                   help="Change the order of the points (used for the CSV rows and for "
+                        "connecting lines). Point numbers are shown on the image.")
+    if not on or n < 2:
+        return
+    sk = sel_key(ds["id"])
+    ss[sk] = selected_index(ds) + 1  # clamp after deletions
+    st.caption("Pick a point by number, or switch the click mode to **Select point** and "
+               "click it on the image. The selected point is circled.")
+    c1, c2 = st.columns([1, 3], vertical_alignment="bottom")
+    c1.number_input("Point #", min_value=1, max_value=n, step=1, key=sk)
+    i = selected_index(ds)
+    with c2:
+        b = st.columns(4)
+        b[0].button("⤒ First", on_click=cb_move_point, args=("first",), width="stretch",
+                    disabled=i == 0, key=f"mv_first_{ds['id']}")
+        b[1].button("↑ Up", on_click=cb_move_point, args=("up",), width="stretch",
+                    disabled=i == 0, key=f"mv_up_{ds['id']}")
+        b[2].button("↓ Down", on_click=cb_move_point, args=("down",), width="stretch",
+                    disabled=i == n - 1, key=f"mv_down_{ds['id']}")
+        b[3].button("⤓ Last", on_click=cb_move_point, args=("last",), width="stretch",
+                    disabled=i == n - 1, key=f"mv_last_{ds['id']}")
+
+    mk = f"move_to_{ds['id']}"
+    ss[mk] = min(max(int(ss.get(mk) or i + 1), 1), n)
+    c1, c2 = st.columns([1, 3], vertical_alignment="bottom")
+    c1.number_input("Move to position", min_value=1, max_value=n, step=1, key=mk)
+    c2.button(f"Move point {i + 1} there", on_click=cb_move_point, args=("to",),
+              key=f"mv_to_{ds['id']}")
+
+    xl, yl = ss.xlabel or "x", ss.ylabel or "y"
+    s = st.columns(5)
+    for col, (label, how) in zip(s, [(f"Sort {xl} ↑", "x"), (f"Sort {xl} ↓", "-x"),
+                                     (f"Sort {yl} ↑", "y"), (f"Sort {yl} ↓", "-y"),
+                                     ("Reverse", "reverse")]):
+        col.button(label, on_click=cb_sort_points, args=(how, M, xlog, ylog),
+                   width="stretch", key=f"sort_{how}_{ds['id']}")
 
 
 def results_section(M, xlog, ylog):
@@ -706,7 +807,7 @@ def main():
     st.title("📈 Plot Digitizer")
     st.caption("Extract numbers from a picture of a graph: calibrate the axes, click the data, download a CSV.")
 
-    disp_w, show_lines = sidebar()
+    disp_w, show_lines, show_numbers = sidebar()
     if ss.img is None:
         welcome()
         return
@@ -724,34 +825,34 @@ def main():
     img_col, panel_col = st.columns([3, 2], gap="large")
 
     with img_col:
-        modes = [MODE_CAL, MODE_ADD, MODE_DEL]
+        modes = [MODE_CAL, MODE_ADD, MODE_SEL, MODE_DEL]
         st.radio("Click mode", modes, key="mode", horizontal=True,
                  help="What a click on the image does.")
+        ads = active_ds()
         hint = {
             MODE_CAL: "Click the origin, then a point on the X axis, then a point on the Y axis.",
-            MODE_ADD: f"Clicks add points to **{active_ds()['name']}**.",
-            MODE_DEL: f"Click a point of **{active_ds()['name']}** to remove it.",
+            MODE_ADD: f"Clicks add points to **{ads['name']}**.",
+            MODE_SEL: f"Click a point of **{ads['name']}** to select it for re-ordering.",
+            MODE_DEL: f"Click a point of **{ads['name']}** to remove it.",
         }[ss.mode]
         st.markdown(hint)
 
-        with st.expander("🔍 Zoom & pan", expanded=ss.zoom > 1):
-            z1, z2, z3 = st.columns(3)
-            z1.select_slider("Zoom", options=[1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0], key="zoom",
-                             format_func=lambda z: f"{z:g}×")
-            z2.slider("Pan left ↔ right (%)", 0, 100, key="cx", disabled=ss.zoom == 1)
-            z3.slider("Pan up ↕ down (%)", 0, 100, key="cy", disabled=ss.zoom == 1)
-
-        view, from_disp, scale = render_view(ss.img, ss.zoom, ss.cx, ss.cy, disp_w, M, show_lines)
-        value = streamlit_image_coordinates(view, width=disp_w, key="canvas")
+        reordering = bool(ss.get(f"reorder_{ads['id']}"))
+        value = digitizer_canvas(
+            disp_w, show_lines,
+            show_numbers=show_numbers or reordering,
+            selected=selected_index(ads) if reordering else None,
+            click_label={MODE_CAL: "Calibrate", MODE_ADD: "Add", MODE_SEL: "Select",
+                         MODE_DEL: "Delete"}[ss.mode],
+        )
 
         if value:
-            sig = (value.get("x"), value.get("y"), value.get("unix_time"))
+            sig = (value.get("seq"), value.get("t"))
             if sig != ss.last_click:
                 ss.last_click = sig
-                shown_w = value.get("width") or disp_w
-                k = disp_w / shown_w
-                px, py = from_disp(value["x"] * k, value["y"] * k)
-                handle_click(px, py, scale)
+                if value.get("view"):
+                    ss.view = value["view"]  # remember zoom/pan across reloads
+                handle_click(float(value["x"]), float(value["y"]), float(value["scale"]))
                 st.rerun()
 
     with panel_col:
