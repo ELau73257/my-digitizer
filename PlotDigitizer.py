@@ -34,6 +34,12 @@ PALETTE = [
     "#00a3a3", "#f032e6", "#8a9a00", "#9a6324", "#800000",
 ]
 CAL_KEYS = ["O", "X", "Y"]
+CAL_STEP_TEXT = {
+    "O": "Click the **origin** - where the X and Y axes cross.",
+    "X": "Click a point on the **X axis** whose value you know (e.g. the last labelled tick).",
+    "Y": "Click a point on the **Y axis** whose value you know (e.g. the top labelled tick).",
+}
+CAL_CURSOR = {"O": "O · origin", "X": "X · point on X axis", "Y": "Y · point on Y axis"}
 CAL_NAMES = {
     "O": "Origin (where the axes cross)",
     "X": "A labelled point on the X axis",
@@ -174,9 +180,11 @@ def compute_calibration(cal_px, vals, xlog, ylog):
         return None, "Enter a number for every calibration value."
     x0, y0, x1, y1 = vals["x0"], vals["y0"], vals["x1"], vals["y1"]
     if xlog and (x0 <= 0 or x1 <= 0):
-        return None, "Log X axis: calibration X values must be greater than 0."
+        return None, ("Log X axis: X values must be greater than 0 - type the real "
+                      "value at the origin (it is never 0 on a log axis).")
     if ylog and (y0 <= 0 or y1 <= 0):
-        return None, "Log Y axis: calibration Y values must be greater than 0."
+        return None, ("Log Y axis: Y values must be greater than 0 - type the real "
+                      "value at the origin (it is never 0 on a log axis).")
     if x0 == x1:
         return None, "The origin X value and the X-axis point value must differ."
     if y0 == y1:
@@ -310,9 +318,19 @@ def bump():
     st.session_state.version += 1
 
 
-def current_calibration():
+def cal_values():
+    """The four typed calibration numbers. A blank origin counts as (0, 0)."""
     ss = st.session_state
     vals = {k: parse_float(ss[f"cal_{k}"]) for k in ("x0", "y0", "x1", "y1")}
+    for k in ("x0", "y0"):
+        if not str(ss[f"cal_{k}"]).strip():
+            vals[k] = 0.0
+    return vals
+
+
+def current_calibration():
+    ss = st.session_state
+    vals = cal_values()
     return compute_calibration(
         ss.calib, vals, ss.xscale == "Logarithmic", ss.yscale == "Logarithmic"
     )
@@ -326,6 +344,33 @@ def cb_set_mode(mode):
 def cb_clear_cal_point(key):
     st.session_state.calib[key] = None
     st.session_state.mode = MODE_CAL
+
+
+def calibration_status():
+    """What the user should do next to finish calibrating.
+    Returns (step, message): step is "O", "X", "Y", "vals", "bad" or "done"."""
+    ss = st.session_state
+    xl, yl = ss.xlabel or "x", ss.ylabel or "y"
+    for k in CAL_KEYS:
+        if ss.calib[k] is None:
+            return k, CAL_STEP_TEXT[k]
+    M, err = current_calibration()
+    if M is not None:
+        return "done", "Axes calibrated - you can start adding points."
+    vals = cal_values()
+    if vals["x1"] is None and not str(ss.cal_x1).strip():
+        return "vals", f"Type the **{xl}** value at point **X** (in the Calibration panel)."
+    if vals["y1"] is None and not str(ss.cal_y1).strip():
+        return "vals", f"Type the **{yl}** value at point **Y** (in the Calibration panel)."
+    return "bad", err
+
+
+def cb_cal_value():
+    """After a calibration value is typed: jump to adding points once complete."""
+    ss = st.session_state
+    if ss.mode == MODE_CAL and calibration_status()[0] == "done":
+        ss.mode = MODE_ADD
+        ss.flash = ("success", "Calibration complete - now click on your data points.")
 
 
 def cb_reset_calibration():
@@ -456,7 +501,8 @@ def image_data_url(img):
     return ss.img_url
 
 
-def digitizer_canvas(disp_w, show_lines, show_numbers, selected, click_label):
+def digitizer_canvas(disp_w, show_lines, show_numbers, selected, click_label,
+                     banner=None, cursor_tag=None):
     ss = st.session_state
     return _digitizer_canvas(
         img=image_data_url(ss.img),
@@ -474,6 +520,8 @@ def digitizer_canvas(disp_w, show_lines, show_numbers, selected, click_label):
         show_numbers=show_numbers,
         selected=selected,
         click_label=click_label,
+        banner=banner,
+        cursor_tag=cursor_tag,
         key="canvas",
         default=None,
     )
@@ -574,29 +622,68 @@ def welcome():
                 "everything as a CSV file.")
 
 
+def calibration_tracker(step):
+    """A row of step chips (Origin -> X point -> Y point -> Values) shown above
+    the image, so it is always obvious what is left to do."""
+    ss = st.session_state
+    vals_ok = step == "done"
+    chips = [("O", "1 · Origin", ss.calib["O"] is not None),
+             ("X", "2 · X-axis point", ss.calib["X"] is not None),
+             ("Y", "3 · Y-axis point", ss.calib["Y"] is not None),
+             ("vals", "4 · Axis values", vals_ok)]
+    html = []
+    for key, label, done in chips:
+        current = key == step or (key == "vals" and step == "bad")
+        if current:
+            style = "background:#ff4b4b;color:#fff;border-color:#ff4b4b;font-weight:700"
+            label = "👉 " + label
+        elif done:
+            style = "background:rgba(33,195,84,.15);border-color:rgba(33,195,84,.6)"
+            label = "✓ " + label
+        else:
+            style = "opacity:.55"
+        html.append(f"<span style='display:inline-block;padding:3px 10px;margin:0 6px 6px 0;"
+                    f"border:1px solid rgba(128,128,128,.5);border-radius:999px;"
+                    f"font-size:.9rem;{style}'>{label}</span>")
+    st.markdown("".join(html), unsafe_allow_html=True)
+
+
 def calibration_panel(M, err):
     ss = st.session_state
+    step, _ = calibration_status()
     st.subheader("Calibration")
-    nxt = next((k for k in CAL_KEYS if ss.calib[k] is None), None)
-    for k in CAL_KEYS:
-        c1, c2 = st.columns([5, 2], vertical_alignment="center")
-        if ss.calib[k] is not None:
-            c1.markdown(f"✅ **{k}** - {CAL_NAMES[k]}")
-            c2.button("Redo", key=f"redo_{k}", on_click=cb_clear_cal_point, args=(k,))
-        elif k == nxt:
-            c1.markdown(f"👉 **{k}** - {CAL_NAMES[k]}  \n*click it on the image*")
-        else:
-            c1.markdown(f"⬜ **{k}** - {CAL_NAMES[k]}")
-
-    st.markdown("**Values at those points**")
+    st.caption("Click three known points on the image, then type their values. "
+               "Blank origin values count as 0.")
     xl, yl = ss.xlabel or "x", ss.ylabel or "y"
-    c1, c2 = st.columns(2)
-    c1.text_input(f"Origin: {xl}", key="cal_x0", placeholder="e.g. 0")
-    c2.text_input(f"Origin: {yl}", key="cal_y0", placeholder="e.g. 0")
-    c1.text_input(f"X-axis point: {xl}", key="cal_x1", placeholder="e.g. 10")
-    c2.text_input(f"Y-axis point: {yl}", key="cal_y1", placeholder="e.g. 100")
-    st.caption("Tip: on log axes the origin is not 0 - enter the real value "
-               "there (e.g. 1 or 0.01). Scientific notation like 1e-3 works.")
+    fields = {
+        "O": [("cal_x0", f"{xl} at origin", "0"), ("cal_y0", f"{yl} at origin", "0")],
+        "X": [("cal_x1", f"{xl} value at X", "e.g. 10")],
+        "Y": [("cal_y1", f"{yl} value at Y", "e.g. 100")],
+    }
+    for k in CAL_KEYS:
+        placed = ss.calib[k] is not None
+        with st.container(border=True):
+            c1, c2 = st.columns([5, 2], vertical_alignment="center")
+            if placed:
+                c1.markdown(f"✅ **{k}** - {CAL_NAMES[k]}")
+                c2.button("Redo", key=f"redo_{k}", on_click=cb_clear_cal_point, args=(k,),
+                          help="Remove this point and click it again")
+            elif k == step:
+                c1.markdown(f"👉 **{k}** - {CAL_NAMES[k]}  \n"
+                            ":red[**click it on the image**]")
+            else:
+                c1.markdown(f"⬜ **{k}** - {CAL_NAMES[k]}")
+            cols = st.columns(2)
+            for col, (key, label, ph) in zip(cols, fields[k]):
+                col.text_input(label, key=key, placeholder=ph, on_change=cb_cal_value)
+            if step == "vals" and placed and any(
+                not str(ss[key]).strip() for key, _, _ in fields[k]
+            ) and k != "O":
+                st.markdown(":red[👆 **Type this value**]")
+
+    if xlog_or_ylog():
+        st.caption("Log axis: the origin is not 0 - type the real value there "
+                   "(e.g. 1 or 0.01). Scientific notation like 1e-3 works.")
 
     if M is not None:
         rot, between = axis_angles(ss.calib)
@@ -605,12 +692,15 @@ def calibration_panel(M, err):
             st.warning("Axes are not perpendicular - double-check the calibration points.")
         st.button("Start adding points →", type="primary", on_click=cb_set_mode,
                   args=(MODE_ADD,), width="stretch")
-    elif any(ss.calib[k] is not None for k in CAL_KEYS) or any(
-        ss[f"cal_{k}"] for k in ("x0", "y0", "x1", "y1")
-    ):
+    elif step == "bad":
         st.warning(err)
     st.button("Reset calibration", on_click=cb_reset_calibration)
     st.caption("When all three points are placed, clicking the image moves the nearest one.")
+
+
+def xlog_or_ylog():
+    ss = st.session_state
+    return ss.xscale == "Logarithmic" or ss.yscale == "Logarithmic"
 
 
 def dataset_editor(M, xlog, ylog):
@@ -834,13 +924,28 @@ def main():
         st.radio("Click mode", modes, key="mode", horizontal=True,
                  help="What a click on the image does.")
         ads = active_ds()
-        hint = {
-            MODE_CAL: "Click the origin, then a point on the X axis, then a point on the Y axis.",
-            MODE_ADD: f"Clicks add points to **{ads['name']}**.",
-            MODE_SEL: f"Click a point of **{ads['name']}** to select it for re-ordering.",
-            MODE_DEL: f"Click a point of **{ads['name']}** to remove it.",
-        }[ss.mode]
-        st.markdown(hint)
+        step, step_msg = calibration_status()
+        if ss.mode == MODE_CAL:
+            calibration_tracker(step)
+            if step == "done":
+                st.success(step_msg)
+            elif step == "bad":
+                st.warning(step_msg)
+            elif step == "vals":  # point steps are shown as a banner on the image itself
+                st.info(step_msg, icon="👉")
+        elif M is None:
+            c1, c2 = st.columns([3, 1], vertical_alignment="center")
+            c1.warning("The axes are not calibrated yet, so points can't be measured.")
+            c2.button("Calibrate now", type="primary", on_click=cb_set_mode,
+                      args=(MODE_CAL,), width="stretch")
+        else:
+            st.markdown({
+                MODE_ADD: f"Clicks add points to **{ads['name']}**.",
+                MODE_SEL: f"Click a point of **{ads['name']}** to select it for re-ordering.",
+                MODE_DEL: f"Click a point of **{ads['name']}** to remove it.",
+            }[ss.mode])
+
+        cal_next = step if ss.mode == MODE_CAL and step in CAL_KEYS else None
 
         reordering = bool(ss.get(f"reorder_{ads['id']}"))
         value = digitizer_canvas(
@@ -849,6 +954,8 @@ def main():
             selected=selected_index(ads) if reordering else None,
             click_label={MODE_CAL: "Calibrate", MODE_ADD: "Add", MODE_SEL: "Select",
                          MODE_DEL: "Delete"}[ss.mode],
+            banner=CAL_STEP_TEXT[cal_next].replace("**", "") if cal_next else None,
+            cursor_tag=CAL_CURSOR[cal_next] if cal_next else None,
         )
 
         if value:

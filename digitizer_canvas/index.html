@@ -220,12 +220,39 @@
       }
     });
 
+    // calibration guidance: a banner when the mouse is away, a tag on the cursor when it is over
+    if (tool === "click" && args.banner && !hover && !drag) {
+      ctx.font = "bold 14px sans-serif"; ctx.textBaseline = "middle";
+      const w = Math.min(dispW - 16, ctx.measureText(args.banner).width + 24);
+      const x = (dispW - w) / 2, y = 8;
+      ctx.fillStyle = "rgba(255,75,75,.95)";
+      roundRect(x, y, w, 30, 8); ctx.fill();
+      ctx.fillStyle = "#fff"; ctx.textAlign = "center";
+      ctx.fillText(args.banner, dispW / 2, y + 15, w - 16);
+      ctx.textAlign = "left";
+    }
+    if (tool === "click" && args.cursor_tag && hover) {
+      ctx.font = "bold 13px sans-serif"; ctx.textBaseline = "middle";
+      const t = "Click: " + args.cursor_tag, w = ctx.measureText(t).width + 14;
+      let x = hover[0] + 14, y = hover[1] + 14;
+      if (x + w > dispW) x = hover[0] - 14 - w;
+      if (y + 22 > dispH) y = hover[1] - 14 - 22;
+      ctx.fillStyle = "rgb(255,235,59)"; roundRect(x, y, w, 22, 5); ctx.fill();
+      ctx.strokeStyle = "#141414"; ctx.lineWidth = 1; ctx.stroke();
+      ctx.fillStyle = "#141414"; ctx.fillText(t, x + 7, y + 11);
+    }
+
     // zoom-tool cursor ring
     if (tool === "zoom" && hover) {
       ctx.beginPath(); ctx.arc(hover[0], hover[1], 14, 0, 2 * Math.PI);
       ctx.lineWidth = 1.5; ctx.strokeStyle = "rgba(0,0,0,.6)"; ctx.stroke();
     }
     syncControls();
+  }
+  function roundRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
   }
   function line(pts) {
     ctx.beginPath(); ctx.moveTo(pts[0][0], pts[0][1]);
@@ -287,7 +314,7 @@
   cv.addEventListener("pointermove", function (ev) {
     const m = pos(ev);
     hover = m;
-    if (!drag) { if (tool === "zoom") draw(); return; }
+    if (!drag) { if (tool === "zoom" || (args && args.cursor_tag)) draw(); return; }
     const dx = m[0] - drag.x0, dy = m[1] - drag.y0;
     if (!drag.moved && Math.hypot(dx, dy) > DRAG_PX) { drag.moved = true; cv.style.cursor = "grabbing"; }
     if (drag.moved) {
@@ -298,7 +325,7 @@
       draw();
     }
   });
-  cv.addEventListener("pointerleave", function () { hover = null; if (tool === "zoom") draw(); });
+  cv.addEventListener("pointerleave", function () { hover = null; draw(); });
   cv.addEventListener("pointerup", function (ev) {
     const d = drag; drag = null;
     cv.style.cursor = tool === "zoom" ? "zoom-in" : "crosshair";
